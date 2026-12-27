@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AR Test</title>
+<style>
+* { box-sizing: border-box; margin: 0 }
+html, body { width: 100%; height: 100%; background: #000; color: #fff; overflow: hidden;
+  font: 500 24px/1.35 system-ui, sans-serif }
+canvas { position: fixed; inset: 0; width: 100%; height: 100% }
+#panel { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center;
+  gap: 14px; padding: 44px; background: #000 }
+#panel[hidden], #tip:empty, video[hidden] { display: none }
+#text { white-space: pre-line; margin-bottom: 8px }
+button { font: inherit; color: #fff; background: #1c1c1e; border: 2px solid #1c1c1e; border-radius: 14px;
+  padding: 11px 18px; text-align: left; outline: none }
+button.on { background: #fff; color: #000; border-color: #fff }
+#tip { position: fixed; left: 0; right: 0; bottom: 30px; text-align: center; font-size: 21px }
+video { height: 250px; align-self: center; border-radius: 12px }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="tip"></div>
+<div id="panel"><div id="text"></div><video id="cam" autoplay muted playsinline hidden></video><div id="buttons" style="display:contents"></div></div>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const canvas = $('view'), draw = canvas.getContext('2d'), RAD = Math.PI / 180
+
+// ---- small vector helpers ----
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k]
+const unit = a => { const n = Math.hypot(...a) || 1; return [a[0] / n, a[1] / n, a[2] / n] }
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+// ---- saved settings ----
+// Meta doesn't say which way the sensor sits in the frame, so `axes` is measured by the setup steps.
+const saved = (() => { try { return JSON.parse(localStorage.ar) } catch { return {} } })()
+const set = { axes: null, flip: false, fov: 14, ...saved }
+const save = () => { try { localStorage.ar = JSON.stringify(set) } catch {} }
+
+// ---- head tracking ----
+let turn = null, lastEvent = 0, events = 0, rate = 0   // turn: rotation from sensor axes to the room
+let head = null, facing = 0                            // head: smoothed {f, u} in the room
+const pins = []
+
+function onOrientation(e) {
+  if (![e.alpha, e.beta, e.gamma].every(Number.isFinite)) return
+  const a = e.alpha * RAD * (set.flip ? -1 : 1), b = e.beta * RAD, g = e.gamma * RAD
+  const [ca, sa, cb, sb, cg, sg] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(g), Math.sin(g)]
+  // Z-X-Y order, as the web standard defines it. Room axes: z is up.
+  turn = [
+    [ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg],
+    [sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg],
+    [-cb * sg, sb, cb * cg]]
+  lastEvent = performance.now(); events++
+}
+setInterval(() => { rate = events; events = 0 }, 1000)
+
+const toRoom = v => turn.map(row => dot(row, v))
+const live = () => turn && performance.now() - lastEvent < 1000
+const yawOf = f => Math.atan2(f[0], f[1])                         // clockwise, like a compass
+const direction = (yaw, pitch) =>
+  [Math.sin(yaw + facing) * Math.cos(pitch), Math.cos(yaw + facing) * Math.cos(pitch), Math.sin(pitch)]
+
+function track(dt) {
+  if (!turn || !set.axes) return
+  const f = toRoom(set.axes.f), u = toRoom(set.axes.u)
+  if (!head) { head = { f, u }; return }
+  // Hold still = steady picture; move = follow at once.
+  const off = Math.acos(Math.min(1, dot(head.f, f))) / RAD + Math.acos(Math.min(1, dot(head.u, u))) / RAD
+  const k = 1 - Math.exp(-dt / (off > 1.5 ? 6 : 60 - off * 36))
+  head.f = unit(add(head.f, add(f, head.f, -1), k))
+  const up = add(head.u, add(u, head.u, -1), k)
+  head.u = unit(add(up, head.f, -dot(up, head.f)))
+}
+
+function recenter() { track(1e4); if (head) facing = yawOf(head.f) }
+
+// ---- drawing ----
+let W = 600, H = 600, focal = 1
+function resize() {
+  W = canvas.width = innerWidth; H = canvas.height = innerHeight
+  focal = W / 2 / Math.tan(set.fov / 2 * RAD)
+}
+addEventListener('resize', resize)
+
+const eye = d => [dot(d, cross(head.f, head.u)), dot(d, head.u), dot(d, head.f)]
+const toScreen = p => p[2] > 0.05 ? [W / 2 + p[0] / p[2] * focal, H / 2 - p[1] / p[2] * focal] : null
+
+function line(a, b) {
+  const p = toScreen(eye(a)), q = toScreen(eye(b))
+  if (!p || !q) return
+  draw.beginPath(); draw.moveTo(...p); draw.lineTo(...q); draw.stroke()
+}
+function label(d, text, size, dy = 0) {
+  const p = toScreen(eye(d))
+  if (!p) return
+  draw.font = `600 ${size}px system-ui, sans-serif`; draw.textAlign = 'center'
+  draw.fillText(text, p[0], p[1] + dy)
+}
+
+const CUBE = [...Array(8).keys()].map(i => [i & 1 ? 1 : -1, i & 2 ? 1 : -1, i & 4 ? 1 : -1])
+function cube(now) {
+  // A 30 cm box, 4 m in front of where you were facing, slowly spinning.
+  const s = 0.15, spin = now / 2500, middle = direction(0, 0).map(v => v * 4)
+  const at = CUBE.map(([x, y, z]) => add(middle, [
+    s * (x * Math.cos(spin) - y * Math.sin(spin)), s * (x * Math.sin(spin) + y * Math.cos(spin)), s * z]))
+  draw.strokeStyle = '#4cd9ff'; draw.lineWidth = 4
+  for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) if (!(i & bit)) line(at[i], at[i | bit])
+}
+
+function pointer(d, text, color) {
+  // An arrow at the edge for a pin that is out of view.
+  const [x, y, z] = eye(d), p = toScreen([x, y, z])
+  if (p && p[0] > 0 && p[0] < W && p[1] > 0 && p[1] < H) return
+  const a = Math.atan2(-y, x), r = Math.min(W, H) / 2 - 46
+  draw.save(); draw.translate(W / 2 + Math.cos(a) * r, H / 2 + Math.sin(a) * r)
+  draw.fillStyle = color; draw.font = '600 20px system-ui, sans-serif'; draw.textAlign = 'center'
+  draw.fillText(text, -Math.cos(a) * 26, -Math.sin(a) * 26 + 7)
+  draw.rotate(a); draw.beginPath(); draw.moveTo(16, 0); draw.lineTo(-6, -11); draw.lineTo(-6, 11); draw.fill()
+  draw.restore()
+}
+
+const LOST = 'No head tracking right now'
+let before = 0
+function frame(now) {
+  requestAnimationFrame(frame)
+  const dt = now - before; before = now
+  track(dt)
+  draw.clearRect(0, 0, W, H)
+  if (!$('panel').hidden) return
+  if (!live()) { $('tip').textContent = LOST; return }
+  if ($('tip').textContent === LOST) $('tip').textContent = ''
+  if (!head) return
+  draw.strokeStyle = draw.fillStyle = '#8e8e93'; draw.lineWidth = 2
+  for (let deg = -180; deg < 180; deg += 5) {
+    const a = direction(deg * RAD, 0)
+    line(a, direction((deg + 5) * RAD, 0))
+    line(a, direction(deg * RAD, (deg % 15 ? 0.4 : 0.9) * RAD))
+    if (deg % 15 === 0) label(a, deg + '°', 18, 24)
+  }
+  cube(now)
+  pins.forEach((pin, i) => {
+    const d = direction(pin.yaw, pin.pitch), p = toScreen(eye(d))
+    if (p) {
+      draw.strokeStyle = draw.fillStyle = '#ffd60a'; draw.lineWidth = 4
+      draw.beginPath(); draw.arc(p[0], p[1], 22, 0, 7); draw.stroke()
+      label(d, String(i + 1), 24, 9)
+    }
+    pointer(d, String(i + 1), '#ffd60a')
+  })
+  draw.fillStyle = '#fff'; draw.beginPath(); draw.arc(W / 2, H / 2, 3, 0, 7); draw.fill()
+}
+
+function dropPin() {
+  if (!head || !live()) return
+  pins.push({ yaw: yawOf(head.f) - facing, pitch: Math.asin(Math.max(-1, Math.min(1, head.f[2]))) })
+  if (pins.length > 9) pins.shift()
+  tip(`Pin ${pins.length} dropped`)
+}
+
+let tipTimer
+function tip(text) {
+  $('tip').textContent = text
+  clearTimeout(tipTimer); tipTimer = setTimeout(() => { $('tip').textContent = '' }, 3500)
+}
+
+// ---- screens ----
+let chosen = 0
+const items = () => [...$('buttons').children]
+function light(i) {
+  const all = items(); if (!all.length) return
+  chosen = (i + all.length) % all.length
+  all.forEach((b, n) => b.classList.toggle('on', n === chosen))
+  all[chosen].focus({ preventScroll: true })
+}
+function show(text, choices) {
+  $('panel').hidden = false; $('tip').textContent = ''; $('text').textContent = text
+  $('buttons').replaceChildren(...choices.map(([name, run]) => {
+    const b = document.createElement('button')
+    b.textContent = name; b.onclick = run; return b
+  }))
+  light(0)
+}
+function enterAR() {
+  stopCapture(); $('panel').hidden = true; $('buttons').replaceChildren()
+  document.activeElement?.blur()
+  tip('Tap to pin  ·  swipe down for menu')
+}
+
+function menu() {
+  stopCapture()
+  show(`Head tracking: ${live() ? rate + ' readings a second' : 'off'}`, [
+    ['Back to AR', enterAR],
+    ['Recenter here', () => { recenter(); enterAR() }],
+    ['Clear pins', () => { pins.length = 0; enterAR() }],
+    ['Adjust', adjust],
+    ['Test camera', () => capture('camera')],
+    ['Test mic', () => capture('mic')]])
+}
+
+function adjust() {
+  const resized = by => { set.fov = Math.max(8, Math.min(30, set.fov + by)); save(); resize(); adjust(); }
+  show(`If things slide the same way you turn, pick "More".\nIf they slide the other way, pick "Less".\nNow: ${set.fov}`, [
+    ['More', () => { resized(-1); light(0) }],
+    ['Less', () => { resized(1); light(1) }],
+    [`Swap left and right: ${set.flip ? 'on' : 'off'}`, () => { set.flip = !set.flip; head = null; save(); adjust(); light(2) }],
+    ['Set up again', setupLevel],
+    ['Done', enterAR]])
+}
+
+// Setup: which sensor direction is up, then which is forward.
+// Looking up tips the sensor's "up" toward forward, so two readings are enough.
+const upNow = () => unit(turn[2])
+function setupLevel() {
+  show('Look straight ahead, hold still, then tap.', [['Next', () => {
+    if (!live()) return start()
+    setupTilt(upNow())
+  }]])
+}
+function setupTilt(level) {
+  show('Now look UP at the ceiling a bit, hold it there, then tap.', [['Done', () => {
+    if (!live()) return start()
+    const now = upNow(), tilt = Math.acos(Math.min(1, dot(now, level))) / RAD
+    if (tilt < 10) { $('text').textContent = 'Look up a little more, then tap.'; return }
+    set.axes = { u: level, f: unit(add(now, level, -dot(now, level))) }
+    save(); head = null
+    show('Look straight ahead again, then tap.', [['Start AR', () => { recenter(); enterAR() }]])
+  }]])
+}
+
+let listening = false
+async function start() {
+  try {
+    const ask = [window.DeviceOrientationEvent, window.DeviceMotionEvent].find(e => e?.requestPermission)
+    if (ask && await ask.requestPermission() !== 'granted') throw Error('Head tracking was not allowed.')
+    if (!listening) { addEventListener('deviceorientation', onOrientation); listening = true }
+    $('text').textContent = 'Waiting for head tracking…'
+    for (let i = 0; i < 30 && !live(); i++) await new Promise(r => setTimeout(r, 100))
+    if (!live()) throw Error('No head tracking readings arrived.')
+  } catch (e) { return show(e.message || String(e), [['Try again', start]]) }
+  if (!set.axes) return setupLevel()
+  recenter(); enterAR()
+}
+
+// ---- camera and mic check: nothing is recorded or sent anywhere ----
+let stream = null, sound = null, attempt = 0
+function stopCapture() {
+  attempt++
+  stream?.getTracks().forEach(t => t.stop()); stream = null
+  sound?.close(); sound = null
+  $('cam').srcObject = null; $('cam').hidden = true
+}
+async function capture(kind) {
+  stopCapture()
+  const mine = attempt
+  show('Asking for permission…', [['Back', menu]])
+  try {
+    const got = await navigator.mediaDevices.getUserMedia(kind === 'camera' ? { video: true } : { audio: true })
+    if (mine !== attempt) return got.getTracks().forEach(t => t.stop())
+    stream = got
+    if (kind === 'camera') {
+      const s = got.getVideoTracks()[0].getSettings()
+      $('cam').srcObject = got; $('cam').hidden = false
+      $('text').textContent = `Camera works: ${s.width} x ${s.height}, ${Math.round(s.frameRate || 0)} fps`
+      return
+    }
+    sound = new AudioContext(); await sound.resume()
+    const meter = sound.createAnalyser(), wave = new Float32Array(meter.fftSize)
+    sound.createMediaStreamSource(got).connect(meter)
+    let loudest = 0
+    const tick = () => {
+      if (mine !== attempt) return
+      meter.getFloatTimeDomainData(wave)
+      const level = Math.min(1, Math.max(...wave.map(Math.abs)) * 3); loudest = Math.max(loudest, level)
+      $('text').textContent = `Say something\n${'█'.repeat(Math.round(level * 16)) || '·'}\n${loudest > 0.1 ? 'Mic works' : 'Nothing heard yet'}`
+      setTimeout(tick, 80)
+    }
+    tick()
+  } catch (e) {
+    if (mine === attempt) $('text').textContent = `${kind === 'camera' ? 'Camera' : 'Mic'} not available: ${e.name || e}`
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopCapture() })
+addEventListener('pagehide', stopCapture)
+
+// ---- input: swipes arrive as arrow keys, a tap as Enter ----
+addEventListener('keydown', e => {
+  const ar = $('panel').hidden
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) ar ? dropPin() : items()[chosen]?.click() }
+  else if (e.key.startsWith('Arrow')) {
+    e.preventDefault()
+    if (ar) { if (e.key === 'ArrowDown') menu() }
+    else light(chosen + (e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1))
+  } else if (e.key === 'Escape' && !ar && set.axes && head) enterAR()
+})
+canvas.addEventListener('click', dropPin)
+
+resize(); requestAnimationFrame(frame)
+show('AR test\nPins things in the room around you.', [['Start', start]])
+</script>
+</body>
+</html>
