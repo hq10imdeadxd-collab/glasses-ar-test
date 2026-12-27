@@ -10,11 +10,11 @@ html, body { width: 100%; height: 100%; background: #000; color: #fff; overflow:
   font: 500 24px/1.35 system-ui, sans-serif }
 canvas { position: fixed; inset: 0; width: 100%; height: 100% }
 #panel { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center;
-  gap: 14px; padding: 44px; background: #000 }
+  gap: 10px; padding: 36px 44px; background: #000 }
 #panel[hidden], #tip:empty, video[hidden] { display: none }
 #text { white-space: pre-line; margin-bottom: 8px }
 button { font: inherit; color: #fff; background: #1c1c1e; border: 2px solid #1c1c1e; border-radius: 14px;
-  padding: 11px 18px; text-align: left; outline: none }
+  padding: 9px 18px; text-align: left; outline: none }
 button.on { background: #fff; color: #000; border-color: #fff }
 #tip { position: fixed; left: 0; right: 0; bottom: 30px; text-align: center; font-size: 21px }
 video { height: 250px; align-self: center; border-radius: 12px }
@@ -38,7 +38,7 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 // ---- saved settings ----
 // Meta doesn't say which way the sensor sits in the frame, so `axes` is measured by the setup steps.
 const saved = (() => { try { return JSON.parse(localStorage.ar) } catch { return {} } })()
-const set = { axes: null, flip: false, fov: 14, ...saved }
+const set = { axes: null, flip: false, fov: 14, lead: 50, ...saved }
 const save = () => { try { localStorage.ar = JSON.stringify(set) } catch {} }
 
 // ---- head tracking ----
@@ -51,11 +51,45 @@ function onOrientation(e) {
   const a = e.alpha * RAD * (set.flip ? -1 : 1), b = e.beta * RAD, g = e.gamma * RAD
   const [ca, sa, cb, sb, cg, sg] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(g), Math.sin(g)]
   // Z-X-Y order, as the web standard defines it. Room axes: z is up.
-  turn = [
+  const now = [
     [ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg],
     [sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg],
     [-cb * sg, sb, cb * cg]]
-  lastEvent = performance.now(); events++
+  const time = performance.now()
+  measure?.push({ time, delay: time - e.timeStamp, m: now, absolute: e.absolute })
+  speedFrom(now, time)
+  turn = now; lastEvent = time; events++
+}
+
+// How fast the head turns, in radians a second around the room's axes. Worked out from the readings
+// themselves, so it can't disagree with them about directions.
+let spin = [0, 0, 0], spinFrom = null, spinTime = 0
+let drift = 0, undo = 0, calm = 0        // sideways creep: its speed, the total removed, and time spent still
+function speedFrom(now, time) {
+  const dt = (time - spinTime) / 1000
+  if (!spinFrom || dt > 0.25) { spinFrom = now; spinTime = time; spin = [0, 0, 0]; return }
+  // Several events can carry one reading, or arrive bunched together. Wait for real news.
+  const same = now.every((row, i) => row.every((v, j) => v === spinFrom[i][j]))
+  if (dt < 0.006 || same && dt < 0.1) return
+  const d = (i, j) => dot(now[i], spinFrom[j])            // the rotation since the last reading
+  const twist = [d(2, 1) - d(1, 2), d(0, 2) - d(2, 0), d(1, 0) - d(0, 1)].map(v => v / 2)
+  const sin = Math.hypot(...twist), scale = sin > 1e-9 ? Math.asin(Math.min(1, sin)) / sin / dt : 1 / dt
+  const k = 1 - Math.exp(-dt / 0.025)
+  spin = spin.map((v, i) => v + (twist[i] * scale - v) * k)
+  spinFrom = now; spinTime = time
+
+  undo += drift * dt
+  // A head held still should not be turning. Whatever sideways turn is left over is the sensor creeping.
+  calm = Math.hypot(...spin) < 2.5 * RAD ? calm + dt : 0
+  if (calm > 0.4) drift += (Math.max(-2 * RAD, Math.min(2 * RAD, spin[2])) - drift) * (1 - Math.exp(-dt / 1.5))
+}
+
+/** Turn v around an axis, by the axis's length in radians. */
+function rotate(v, by) {
+  const a = Math.hypot(...by)
+  if (a < 1e-9) return v
+  const n = by.map(x => x / a), c = Math.cos(a)
+  return add(add(v.map(x => x * c), cross(n, v), Math.sin(a)), n, dot(n, v) * (1 - c))
 }
 setInterval(() => { rate = events; events = 0 }, 1000)
 
@@ -67,17 +101,20 @@ const direction = (yaw, pitch) =>
 
 function track(dt) {
   if (!turn || !set.axes) return
-  const f = toRoom(set.axes.f), u = toRoom(set.axes.u)
+  // Draw where the head will be when the picture is seen, not where it was at the last reading.
+  // Fades out when nearly still, where it would only add shake.
+  const steady = [spin[0], spin[1], spin[2] - drift], speed = Math.hypot(...steady) / RAD
+  const ahead = (Math.min(80, performance.now() - lastEvent) + set.lead) / 1000 * Math.min(1, speed / 4)
+  const place = v => rotate(rotate(toRoom(v), steady.map(x => x * ahead)), [0, 0, -undo])
+  const f = place(set.axes.f), u = place(set.axes.u)
   if (!head) { head = { f, u }; return }
-  // Hold still = steady picture; move = follow at once.
-  const off = Math.acos(Math.min(1, dot(head.f, f))) / RAD + Math.acos(Math.min(1, dot(head.u, u))) / RAD
-  const k = 1 - Math.exp(-dt / (off > 1.5 ? 6 : 60 - off * 36))
+  const k = 1 - Math.exp(-dt / (speed > 4 ? 4 : 40 - speed * 9))
   head.f = unit(add(head.f, add(f, head.f, -1), k))
   const up = add(head.u, add(u, head.u, -1), k)
   head.u = unit(add(up, head.f, -dot(up, head.f)))
 }
 
-function recenter() { track(1e4); if (head) facing = yawOf(head.f) }
+function recenter() { head = null; track(0); if (head) facing = yawOf(head.f) }
 
 // ---- drawing ----
 let W = 600, H = 600, focal = 1
@@ -198,18 +235,52 @@ function menu() {
     ['Recenter here', () => { recenter(); enterAR() }],
     ['Clear pins', () => { pins.length = 0; enterAR() }],
     ['Adjust', adjust],
+    ['Measure', startMeasure],
     ['Test camera', () => capture('camera')],
     ['Test mic', () => capture('mic')]])
 }
 
 function adjust() {
   const resized = by => { set.fov = Math.max(8, Math.min(30, set.fov + by)); save(); resize(); adjust(); }
-  show(`If things slide the same way you turn, pick "More".\nIf they slide the other way, pick "Less".\nNow: ${set.fov}`, [
-    ['More', () => { resized(-1); light(0) }],
-    ['Less', () => { resized(1); light(1) }],
-    [`Swap left and right: ${set.flip ? 'on' : 'off'}`, () => { set.flip = !set.flip; head = null; save(); adjust(); light(2) }],
+  const lead = by => { set.lead = Math.max(0, Math.min(150, set.lead + by)); save(); adjust() }
+  show(`Size ${set.fov}, prediction ${set.lead}`, [
+    ['Moves with my head', () => { resized(-1); light(0) }],
+    ['Moves too far', () => { resized(1); light(1) }],
+    ['Trails behind', () => { lead(15); light(2) }],
+    ['Overshoots', () => { lead(-15); light(3) }],
+    [`Swap left and right: ${set.flip ? 'on' : 'off'}`, () => { set.flip = !set.flip; head = null; spinFrom = null; drift = undo = 0; save(); adjust(); light(4) }],
     ['Set up again', setupLevel],
     ['Done', enterAR]])
+}
+
+// Ten seconds of holding still shows how good the sensor really is.
+let measure = null
+async function startMeasure() {
+  show('Look at one spot and hold still for 10 seconds.', [['Cancel', menu]])
+  await new Promise(r => setTimeout(r, 1500))
+  if ($('buttons').textContent !== 'Cancel') return
+  const got = measure = [], undoBefore = undo
+  for (let left = 10; left; left--) {
+    $('text').textContent = `Hold still… ${left}`
+    await new Promise(r => setTimeout(r, 1000))
+    if ($('buttons').textContent !== 'Cancel') { if (measure === got) measure = null; return }
+  }
+  measure = null
+  show(got.length > 5 ? report(got, undo - undoBefore) : 'Not enough readings arrived.', [['Back', menu], ['Again', startMeasure]])
+}
+function report(got, removed) {
+  const middle = list => [...list].sort((a, b) => a - b)[list.length >> 1]
+  const seconds = (got.at(-1).time - got[0].time) / 1000
+  const fresh = got.filter((g, i) => i && g.m.some((row, r) => row.some((v, c) => v !== got[i - 1].m[r][c]))).length
+  const yaw = got.map(g => yawOf(g.m.map(row => dot(row, set.axes.f))) / RAD)
+  const tilt = got.map(g => Math.asin(dot(g.m[2], set.axes.f)) / RAD)
+  const wrap = d => ((d + 540) % 360) - 180, third = list => list.slice(0, 20), end = list => list.slice(-20)
+  const side = wrap(middle(end(yaw)) - middle(third(yaw)))
+  return `Readings: ${Math.round(got.length / seconds)}/s, new: ${Math.round(fresh / seconds)}/s\n` +
+    `Delay: ${Math.round(middle(got.map(g => g.delay)))} ms\n` +
+    `Sideways drift: ${side.toFixed(1)}°, after fix: ${wrap(side + removed / RAD).toFixed(1)}°\n` +
+    `Up/down drift: ${(middle(end(tilt)) - middle(third(tilt))).toFixed(1)}°\n` +
+    `Compass: ${got[0].absolute ? 'yes' : 'no'}`
 }
 
 // Setup: which sensor direction is up, then which is forward.
